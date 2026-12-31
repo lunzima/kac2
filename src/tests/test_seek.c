@@ -21,6 +21,11 @@ static void expect(int ok, const char *fmt, ...)
     va_end(ap);
 }
 
+static uint32_t seek_get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 int main(void)
 {
     const uint32_t frames = 5000;
@@ -44,7 +49,7 @@ int main(void)
         pcm[i] = (int16_t)((((i / 2u) * 6151u) % 65000u) - 32500);
 
     printf("== seek index ==\n");
-    for (tier = 1; tier <= 5; tier++) {
+    for (tier = 1; tier <= KAC_TIER_MAX; tier++) {
         /* Densest legal index: one point per file block, where the index can
          * exceed the slice data and expose buffer-bound mistakes. */
         unsigned n = kac_tiers[tier - 1].n;
@@ -124,6 +129,80 @@ int main(void)
         rc = kacdec_seek(&d, frames);
         expect(rc == KAC_E_RANGE, "T%u seek(total) rc=%d", tier, rc);
         printf("  ok  T%u stride=%u\n", tier, stride);
+    }
+
+    { /* A seek whose snapshot mode cannot be loaded fails before committing:
+       * the handle stays exactly where it was and still decodes the old tail. */
+        uint8_t *m    = (uint8_t *)malloc(len);
+        size_t   ssz  = kac_snapset_bytes(ch);
+        uint32_t db   = seek_get32(image + 24);
+        uint32_t ent  = seek_get32(image + 32);
+        size_t   snap = KAC_HDR_SIZE + ((image[5] & KAC_FLAG_INIT) ? ssz : 0u) +
+                      ((image[5] & KAC_FLAG_LOOP) ? ssz : 0u) + db + (size_t)ent * 4u;
+        uint32_t oldpos = stride + 13u, k = 2u;
+        kacdec_t before;
+
+        expect(m != NULL, "snap fixture buffer");
+        if (m) {
+            memcpy(m, image, len);
+            m[snap + (size_t)k * ssz + KAC_SNAP_SIZE + 32u] |= KAC_MODE_RESERVED;
+            kacdec_init(&d);
+            expect(kacdec_open(&d, m, len) == KAC_OK, "bad snapshot mode still opens");
+            expect(kacdec_seek(&d, oldpos) == KAC_OK, "seek before the bad entry");
+            before = d;
+            rc     = kacdec_seek(&d, k * stride + 5u);
+            expect(rc == KAC_E_SNAP, "seek to a bad snapshot mode rc=%d", rc);
+            expect(memcmp(&before, &d, sizeof d) == 0,
+                   "a failed snapshot seek leaves the handle untouched");
+            rc = kacdec_read(&d, tail, 16u);
+            expect(rc == 16, "read after a failed snapshot seek rc=%d", rc);
+            if (rc == 16) {
+                uint32_t j;
+                int      mism = 0;
+                for (j = 0; j < 16u * ch; j++)
+                    if (tail[j] != ref[oldpos * ch + j])
+                        mism++;
+                expect(mism == 0, "failed snapshot seek: %d samples differ", mism);
+            }
+            free(m);
+        }
+    }
+
+    { /* A forward skip that would decode non-zero T7 padding is refused before
+       * the handle is moved. */
+        uint8_t *m     = (uint8_t *)malloc(len);
+        size_t   ssz   = kac_snapset_bytes(ch);
+        uint32_t db    = seek_get32(image + 24);
+        size_t   data0 = KAC_HDR_SIZE + ((image[5] & KAC_FLAG_INIT) ? ssz : 0u) +
+                       ((image[5] & KAC_FLAG_LOOP) ? ssz : 0u);
+        uint32_t ent1   = seek_get32(image + data0 + db + 4u);
+        uint32_t oldpos = 5u;
+        kacdec_t before;
+
+        expect(m != NULL, "padding fixture buffer");
+        if (m) {
+            memcpy(m, image, len);
+            m[data0 + ent1] |= 0x01u;
+            kacdec_init(&d);
+            expect(kacdec_open(&d, m, len) == KAC_OK, "bad T7 padding file opens");
+            expect(kacdec_read(&d, tail, oldpos) == (int32_t)oldpos, "read before bad padding");
+            before = d;
+            rc     = kacdec_seek(&d, stride + 3u);
+            expect(rc == KAC_E_DATA, "seek over non-zero T7 padding rc=%d", rc);
+            expect(memcmp(&before, &d, sizeof d) == 0,
+                   "a failed padding seek leaves the handle untouched");
+            rc = kacdec_read(&d, tail, 10u);
+            expect(rc == 10, "read after a failed padding seek rc=%d", rc);
+            if (rc == 10) {
+                uint32_t j;
+                int      mism = 0;
+                for (j = 0; j < 10u * ch; j++)
+                    if (tail[j] != ref[oldpos * ch + j])
+                        mism++;
+                expect(mism == 0, "failed padding seek: %d samples differ", mism);
+            }
+            free(m);
+        }
     }
 
     free(pcm);

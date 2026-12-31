@@ -1,5 +1,6 @@
 /* test_bad.c -- malformed files must be rejected, without undefined behaviour.
  * Every case runs under the sanitizers as well (see tests/run.sh). */
+#include "wav_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,368 @@ static void put32(uint8_t *p, uint32_t v)
 static uint32_t get32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+struct wav_case {
+    uint32_t frames;
+    unsigned ch;
+    uint32_t rate;
+    int      layout;
+};
+
+static void wav_fill_pcm(int16_t *pcm, uint32_t frames, unsigned ch)
+{
+    size_t i, n = (size_t)frames * ch;
+
+    for (i = 0; i < n; i++) {
+        uint32_t raw = (uint32_t)((i * 2654435761u) >> 16);
+        int32_t  s   = (int32_t)raw - 32768;
+        pcm[i]       = (int16_t)s;
+    }
+    if (n > 0u)
+        pcm[0] = (int16_t)-32768;
+    if (n > 1u)
+        pcm[1] = (int16_t)32767;
+    if (n > 2u)
+        pcm[2] = 0;
+    if (n > 3u)
+        pcm[3] = -1;
+    if (n > 4u)
+        pcm[4] = 1;
+    if (n > 5u)
+        pcm[n - 1u] = (int16_t)-32768;
+}
+
+static uint8_t *wav_emit_chunk(uint8_t *p, const char *tag, const void *body, uint32_t csz)
+{
+    memcpy(p, tag, 4);
+    wav_p32(p + 4, csz);
+    if (body && csz)
+        memcpy(p + 8, body, csz);
+    p += 8u + (size_t)csz;
+    if (csz & 1u)
+        p++;
+    return p;
+}
+
+static uint8_t *wav_build(const int16_t *pcm, uint32_t frames, unsigned ch, uint32_t rate,
+                          int layout, size_t *out_len)
+{
+    uint32_t samples = frames * ch;
+    size_t   n       = (size_t)samples * 2u;
+    uint8_t *b       = (uint8_t *)malloc(n + 1024u);
+    uint8_t  fmt[18], small[16];
+    uint8_t *p, *data_at;
+    uint32_t i;
+
+    if (!b)
+        return NULL;
+    memset(b, 0, n + 1024u);
+    memset(fmt, 0, sizeof fmt);
+    wav_p16(fmt, 1u);
+    wav_p16(fmt + 2, (uint16_t)ch);
+    wav_p32(fmt + 4, rate);
+    wav_p32(fmt + 8, rate * ch * 2u);
+    wav_p16(fmt + 12, (uint16_t)(ch * 2u));
+    wav_p16(fmt + 14, 16u);
+    memcpy(b, "RIFF", 4);
+    memcpy(b + 8, "WAVE", 4);
+    p = b + 12;
+    if (layout == 4) {
+        small[0] = 0x7fu;
+        p        = wav_emit_chunk(p, "JUNK", small, 1u);
+    }
+    if (layout == 6) {
+        small[0] = 'o';
+        small[1] = 'k';
+        p        = wav_emit_chunk(p, "LIST", small, 2u);
+    }
+    if (layout != 2 && layout != 6)
+        p = wav_emit_chunk(p, "fmt ", fmt, layout == 3 ? 18u : 16u);
+    if (layout == 1) {
+        small[0] = 0xde;
+        small[1] = 0xad;
+        small[2] = 0xbe;
+        p        = wav_emit_chunk(p, "JUNK", small, 3u);
+    }
+    if (layout == 4) {
+        memcpy(small, "JUNKJUNK", 8);
+        p = wav_emit_chunk(p, "JUNK", small, 6u);
+        memcpy(small, "12345678", 8);
+        p = wav_emit_chunk(p, "LIST", small, 8u);
+    }
+    memcpy(p, "data", 4);
+    wav_p32(p + 4, (uint32_t)n);
+    data_at = p + 8;
+    p       = data_at + n;
+    if (layout == 3) {
+        memcpy(small, "abcd", 4);
+        p = wav_emit_chunk(p, "LIST", small, 4u);
+    }
+    if (layout == 5) {
+        memcpy(small, "xyz", 3);
+        p = wav_emit_chunk(p, "LIST", small, 3u);
+    }
+    if (layout == 4) {
+        memcpy(small, "abcde", 5);
+        p = wav_emit_chunk(p, "JUNK", small, 5u);
+    }
+    if (layout == 2 || layout == 6)
+        p = wav_emit_chunk(p, "fmt ", fmt, 16u);
+    for (i = 0; i < samples; i++)
+        wav_p16(data_at + 2u * i, (uint16_t)pcm[i]);
+    wav_p32(b + 4, (uint32_t)((size_t)(p - b) - 8u));
+    *out_len = (size_t)(p - b);
+    return b;
+}
+
+static FILE *wav_open_bytes(const uint8_t *bytes, size_t len)
+{
+    FILE *f = tmpfile();
+    if (!f)
+        return NULL;
+    if (fwrite(bytes, 1, len, f) != len) {
+        fclose(f);
+        return NULL;
+    }
+    return f;
+}
+
+static void run_wav_cases(void)
+{
+    static const struct wav_case cases[16] = {
+        {1u, 1u, 44100u, 0},   {2u, 1u, 8000u, 0},    {256u, 1u, 48000u, 0},
+        {257u, 1u, 44100u, 1}, {15u, 1u, 22050u, 2},  {37u, 1u, 16000u, 3},
+        {64u, 1u, 11025u, 6},  {3u, 1u, 96000u, 4},   {1u, 2u, 44100u, 0},
+        {127u, 2u, 48000u, 0}, {128u, 2u, 44100u, 0}, {129u, 2u, 44100u, 1},
+        {500u, 2u, 8000u, 2},  {255u, 2u, 32000u, 3}, {1000u, 2u, 44100u, 4},
+        {17u, 2u, 192000u, 6}
+    };
+    uint32_t ci;
+
+    printf("== wav reader/writer ==\n");
+
+    { /* SampleRate == 0 is refused before any PCM allocation. */
+        int16_t  pcm[16];
+        uint8_t *b;
+        size_t   len;
+        FILE    *f;
+        kac_wav  w;
+        unsigned chs[2] = {1u, 2u};
+        unsigned c;
+
+        for (c = 0; c < 2u; c++) {
+            wav_fill_pcm(pcm, 4u, chs[c]);
+            b = wav_build(pcm, 4u, chs[c], 44100u, 0, &len);
+            expect_rc(b != NULL, 1, "rate-zero fixture");
+            if (!b)
+                continue;
+            wav_p32(b + 24, 0u);
+            f = wav_open_bytes(b, len);
+            expect_rc(f != NULL, 1, "tmpfile for rate-zero fixture");
+            if (f) {
+                expect_rc(wav_read_file(f, &w, KAC_MAX_TOTAL), -1,
+                          "wav_read refuses SampleRate == 0");
+                expect_rc(w.pcm == NULL && w.frames == 0u && w.channels == 0u, 1,
+                          "rate zero leaves the WAV untouched");
+                fclose(f);
+            }
+            free(b);
+        }
+    }
+
+    { /* A data chunk that is not a whole number of 2*ch frames is refused, not
+       * truncated to its whole-frame prefix. */
+        int16_t  pcm[16];
+        uint8_t *b;
+        size_t   len;
+        FILE    *f;
+        kac_wav  w;
+        unsigned chs[2]   = {1u, 2u};
+        unsigned tails[2] = {1u, 2u};
+        unsigned c;
+
+        for (c = 0; c < 2u; c++) {
+            wav_fill_pcm(pcm, 2u, chs[c]);
+            b = wav_build(pcm, 2u, chs[c], 44100u, 0, &len);
+            expect_rc(b != NULL, 1, "partial-frame fixture");
+            if (!b)
+                continue;
+            b[len] = 0x5au;
+            len++;
+            wav_p32(b + 4, (uint32_t)(len - 8u));
+            wav_p32(b + 40, (uint32_t)((size_t)2u * chs[c] * 2u + tails[c]));
+            f = wav_open_bytes(b, len);
+            expect_rc(f != NULL, 1, "tmpfile for partial-frame fixture");
+            if (f) {
+                expect_rc(wav_read_file(f, &w, KAC_MAX_TOTAL), -1,
+                          "wav_read refuses a partial frame");
+                expect_rc(w.pcm == NULL && w.frames == 0u && w.channels == 0u, 1,
+                          "partial frame leaves the WAV untouched");
+                fclose(f);
+            }
+            free(b);
+        }
+    }
+
+    { /* max_frames boundary: the exact limit is accepted, one less is refused
+       * before the PCM buffer is allocated. */
+        int16_t  pcm[16];
+        uint8_t *b;
+        size_t   len;
+        FILE    *f;
+        kac_wav  w;
+
+        wav_fill_pcm(pcm, 4u, 1u);
+        b = wav_build(pcm, 4u, 1u, 44100u, 0, &len);
+        expect_rc(b != NULL, 1, "max_frames fixture");
+        if (b) {
+            f = wav_open_bytes(b, len);
+            expect_rc(f != NULL, 1, "tmpfile for max_frames fixture");
+            if (f) {
+                expect_rc(wav_read_file(f, &w, 4u), 0, "max_frames == frames accepted");
+                expect_rc(w.frames == 4u && w.pcm != NULL &&
+                              memcmp(w.pcm, pcm, 4u * sizeof(int16_t)) == 0,
+                          1, "max_frames boundary PCM is bit exact");
+                wav_free(&w);
+                expect_rc(wav_read_file(f, &w, 3u), -1, "max_frames == frames-1 refused");
+                expect_rc(w.pcm == NULL && w.frames == 0u, 1,
+                          "max_frames refusal leaves the WAV untouched");
+                fclose(f);
+            }
+            free(b);
+        }
+    }
+
+    { /* WAV size fields stay inside 32 bits; an overflowing header is refused
+       * before anything is written. */
+        FILE    *wf     = tmpfile();
+        uint8_t  wh[44];
+        uint32_t dbytes = (uint32_t)((uint64_t)KAC_MAX_TOTAL * 2u * 2u);
+
+        expect_rc(wf != NULL, 1, "tmpfile for wav header");
+        if (wf) {
+            expect_rc(wav_write_header(wf, KAC_MAX_TOTAL, 2u, 44100u), 0,
+                      "largest KAC frames fit a WAV header");
+            expect_rc(wav_seek(wf, 0u, SEEK_SET) == 0 && fread(wh, 1, 44u, wf) == 44u, 1,
+                      "read back the largest WAV header");
+            expect_rc(wav_g32(wh + 40) == dbytes, 1, "largest WAV header data size");
+            expect_rc(wav_g32(wh + 4) == 36u + dbytes, 1, "largest WAV header RIFF size");
+            expect_rc(wav_g32(wh + 28) == 44100u * 2u * 2u, 1,
+                      "largest WAV header byte rate");
+            expect_rc(wh[36] == 'd' && wh[37] == 'a' && wh[38] == 't' && wh[39] == 'a', 1,
+                      "largest WAV header data tag");
+            expect_rc(wav_write_header(wf, 0x80000000u, 1u, 44100u), -1,
+                      "overflowing WAV data bytes refused");
+            expect_rc(wav_write_header(wf, 128u, 1u, 0x80000001u), -1,
+                      "overflowing WAV byte rate refused");
+            expect_rc(wav_write_header(wf, 128u, 3u, 44100u), -1,
+                      "WAV channel count outside 1..2 refused");
+            fclose(wf);
+        }
+    }
+
+    { /* The encoder's buffer bound at the largest accepted frame count is
+       * computed without allocating a PCM file. */
+        kac_t  g;
+        size_t bound;
+
+        kac_init(&g);
+        expect_rc(kac_set_num_channels(&g, 2) == 0 && kac_set_in_samplerate(&g, 44100) == 0, 1,
+                  "max-frame encoder setup");
+        expect_rc(kac_init_params(&g) == 0, 1, "max-frame encoder init_params");
+        bound = kac_encode_bufsize(&g, KAC_MAX_TOTAL);
+        expect_rc(bound > 0u && (uint64_t)bound <= 0xffffffffu, 1,
+                  "encode bound at KAC_MAX_TOTAL fits in 32 bits");
+    }
+
+    /* Sixteen valid WAV layouts: read PCM bit-exact, write it back through
+     * wav_write_header/wav_write_frames and check every header and payload
+     * byte, then read the written WAV back bit-exact. */
+    for (ci = 0; ci < 16u; ci++) {
+        const struct wav_case *c = &cases[ci];
+        size_t                  samples = (size_t)c->frames * c->ch;
+        size_t                  n       = samples * sizeof(int16_t);
+        int16_t                *pcm     = (int16_t *)malloc(n);
+        uint8_t                *b       = NULL;
+        size_t                  len = 0, wlen, i;
+        FILE                   *f, *of;
+        kac_wav                 w, w2;
+        char                    nm[64];
+
+        snprintf(nm, sizeof nm, "wav valid case %u (%ux%u@%u layout %d)", ci + 1u, c->frames,
+                 c->ch, c->rate, c->layout);
+        expect_rc(pcm != NULL, 1, nm);
+        if (!pcm)
+            continue;
+        wav_fill_pcm(pcm, c->frames, c->ch);
+        b = wav_build(pcm, c->frames, c->ch, c->rate, c->layout, &len);
+        expect_rc(b != NULL, 1, nm);
+        if (!b) {
+            free(pcm);
+            continue;
+        }
+        f = wav_open_bytes(b, len);
+        expect_rc(f != NULL, 1, nm);
+        if (!f) {
+            free(b);
+            free(pcm);
+            continue;
+        }
+        expect_rc(wav_read_file(f, &w, KAC_MAX_TOTAL), 0, nm);
+        expect_rc(w.frames == c->frames && w.channels == c->ch && w.rate == c->rate, 1, nm);
+        expect_rc(w.pcm != NULL && memcmp(w.pcm, pcm, n) == 0, 1, nm);
+        wav_free(&w);
+        fclose(f);
+
+        of = tmpfile();
+        expect_rc(of != NULL, 1, nm);
+        if (of) {
+            uint8_t *wb;
+
+            expect_rc(wav_write_header(of, c->frames, c->ch, c->rate), 0, nm);
+            expect_rc(wav_write_frames(of, pcm, c->frames, c->ch), 0, nm);
+            wav_seek(of, 0u, SEEK_END);
+            wlen = (size_t)wav_tell(of);
+            expect_rc(wlen == 44u + n, 1, nm);
+            wb = (uint8_t *)malloc(wlen ? wlen : 1u);
+            expect_rc(wb != NULL, 1, nm);
+            if (wb) {
+                expect_rc(wav_seek(of, 0u, SEEK_SET) == 0 && fread(wb, 1, wlen, of) == wlen,
+                          1, nm);
+                expect_rc(memcmp(wb, "RIFF", 4) == 0 && memcmp(wb + 8, "WAVE", 4) == 0 &&
+                              memcmp(wb + 12, "fmt ", 4) == 0 && memcmp(wb + 36, "data", 4) == 0,
+                          1, nm);
+                expect_rc(wav_g32(wb + 4) == 36u + (uint32_t)n && wav_g32(wb + 16) == 16u &&
+                              wav_g16(wb + 20) == 1u && wav_g16(wb + 22) == c->ch &&
+                              wav_g32(wb + 24) == c->rate &&
+                              wav_g32(wb + 28) == c->rate * c->ch * 2u &&
+                              wav_g16(wb + 32) == (uint16_t)(c->ch * 2u) &&
+                              wav_g16(wb + 34) == 16u && wav_g32(wb + 40) == (uint32_t)n,
+                          1, nm);
+                {
+                    int bytes_ok = 1;
+                    for (i = 0; i < samples; i++) {
+                        uint16_t u = (uint16_t)pcm[i];
+                        if (wb[44u + 2u * i] != (uint8_t)(u & 0xffu) ||
+                            wb[45u + 2u * i] != (uint8_t)(u >> 8))
+                            bytes_ok = 0;
+                    }
+                    expect_rc(bytes_ok, 1, nm);
+                }
+                expect_rc(wav_read_file(of, &w2, KAC_MAX_TOTAL), 0, nm);
+                expect_rc(w2.frames == c->frames && w2.channels == c->ch && w2.rate == c->rate &&
+                              w2.pcm != NULL && memcmp(w2.pcm, pcm, n) == 0,
+                          1, nm);
+                wav_free(&w2);
+                free(wb);
+            }
+            fclose(of);
+        }
+        free(b);
+        free(pcm);
+    }
+    printf("  ok  wav bit-exact valid cases: 16\n");
 }
 
 int main(void)
@@ -299,6 +662,8 @@ int main(void)
     expect_rc(kacdec_open(&d, base, 0), KAC_E_SIZE, "zero length");
     expect_rc(kacdec_open(&d, NULL, len), KAC_E_ARG, "NULL buffer");
     expect_rc(kacdec_open(NULL, base, len), KAC_E_ARG, "NULL handle");
+
+    run_wav_cases();
 
     free(base);
     free(out);

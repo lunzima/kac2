@@ -475,6 +475,204 @@ grep -q "chunk 440 samples" "$TMP/ld.err" ||
     fail "--chunk-ms 10 should give a 440-sample chunk at 44.1 kHz"
 "$BIN" -S --decode "$TMP/ld10.kac" "$TMP/ld10.wav" || fail "10 ms stream decode failed"
 
+# Chunks longer than the file block B(rate) decode whole: 960 > 840 at 44.1 kHz
+# and 960 > 120 at 8 kHz.
+"$BIN" -S --lowdelay --chunk-ms 1000 "$WAV" "$TMP/ld960.kac" ||
+    fail "--lowdelay --chunk-ms 1000 encode failed"
+"$BIN" -S --decode "$TMP/ld960.kac" "$TMP/ld960.wav" || fail "960-sample chunk decode failed"
+IFS=' ' read -r ld960_frames _ <<<"$(frames_of "$TMP/ld960.wav")"
+[ "$ld960_frames" -eq "$in_frames" ] ||
+    fail "960-sample chunk decoded $ld960_frames frames, expected $in_frames"
+python3 - "$TMP/w8k.wav" <<'PY' || fail "could not write 8 kHz WAV"
+import math, struct, sys, wave
+n = 1600
+frames = bytearray()
+for i in range(n):
+    v = int(12000 * math.sin(2 * math.pi * 440 * i / 8000))
+    frames += struct.pack('<hh', v, -(v // 2))
+w = wave.open(sys.argv[1], 'wb')
+w.setnchannels(2)
+w.setsampwidth(2)
+w.setframerate(8000)
+w.writeframes(bytes(frames))
+w.close()
+PY
+"$BIN" -S --lowdelay 3 --chunk-ms 1000 "$TMP/w8k.wav" "$TMP/w8k.kac" ||
+    fail "8 kHz 960-sample chunk encode failed"
+"$BIN" -S --decode "$TMP/w8k.kac" "$TMP/w8k.wav" || fail "8 kHz 960-sample chunk decode failed"
+IFS=' ' read -r w8k_frames _ <<<"$(frames_of "$TMP/w8k.wav")"
+[ "$w8k_frames" -eq 1600 ] || fail "8 kHz stream decoded $w8k_frames frames, expected 1600"
+
+# T7 streams leave four padding bits per slice; a set bit is a decode error.
+"$BIN" -S --lowdelay 7 --chunk-ms 10 "$WAV" "$TMP/ld7.kac" || fail "T7 stream encode failed"
+"$BIN" -S --decode "$TMP/ld7.kac" "$TMP/ld7.wav" || fail "T7 stream decode failed"
+
+# Stream pre-scan and dry-run validation: bad tier bytes and T7 padding must be
+# reported with the decoder's own code and leave no output WAV behind.
+python3 - "$TMP/ld_lr.kac" "$TMP/ld7.kac" "$TMP/bad_spare.kac" "$TMP/bad_ms.kac" \
+    "$TMP/bad_chunk0.kac" "$TMP/bad_pad.kac" <<'PY' || fail "could not build malformed streams"
+import sys
+NS = [60, 30, 20, 15, 12, 10, 8]
+def chunks(b):
+    flags = b[5]
+    ch = b[6]
+    stride = int.from_bytes(b[28:32], 'little')
+    hlen = 36 + (ch * 33 + (16 if ch == 2 else 0) if flags & 2 else 0)
+    out = []
+    pos = hlen
+    sl = ch * 8
+    while pos < len(b):
+        t = b[pos] & 7
+        n = NS[t - 1]
+        full = stride // n
+        avail = len(b) - pos
+        if avail >= 1 + full * sl:
+            out.append((pos, 1 + full * sl))
+            pos += 1 + full * sl
+        else:
+            out.append((pos, avail))
+            break
+    return out
+def save(src, dst, fn):
+    b = bytearray(open(src, 'rb').read())
+    fn(b, chunks(b))
+    open(dst, 'wb').write(b)
+lr, seven, spare, ms, chunk0, pad = sys.argv[1:]
+save(lr, spare, lambda b, c: b.__setitem__(c[1][0], b[c[1][0]] | 0x40))
+save(lr, ms, lambda b, c: b.__setitem__(c[1][0], b[c[1][0]] | 0x08))
+save(lr, chunk0, lambda b, c: b.__setitem__(c[0][0], (b[c[0][0]] & ~7) | 6))
+save(seven, pad, lambda b, c: b.__setitem__(c[1][0] + 1, b[c[1][0] + 1] | 0x01))
+PY
+for spec in 'bad_spare|error -6' 'bad_ms|error -6' 'bad_chunk0|error -6' 'bad_pad|decode failed (-9)'; do
+    name=${spec%%|*}
+    want=${spec#*|}
+    rm -f "$TMP/bad_out.wav"
+    "$BIN" -S --decode "$TMP/$name.kac" "$TMP/bad_out.wav" >/dev/null 2>"$TMP/bad.err"
+    st=$?
+    if [ "$st" -eq 0 ]; then
+        fail "$name should be rejected"
+    fi
+    if [ -e "$TMP/bad_out.wav" ]; then
+        fail "$name left an output WAV behind"
+    fi
+    grep -Fq -- "$want" "$TMP/bad.err" ||
+        fail "$name did not report '$want': $(cat "$TMP/bad.err")"
+done
+
+# A malformed zero-sample file has no stream shape and must be rejected as a
+# file (TotalSamples zero), not routed through the stream decoder.
+"$BIN" -S "$WAV" "$TMP/zero.kac" || fail "zero-sample fixture encode failed"
+python3 - "$TMP/zero.kac" <<'PY' || fail "could not build zero-sample file"
+import sys
+b = bytearray(open(sys.argv[1], 'rb').read())
+b[12:16] = (0).to_bytes(4, 'little')
+b[24:28] = (0).to_bytes(4, 'little')
+b[28:32] = (0).to_bytes(4, 'little')
+b[32:36] = (0).to_bytes(4, 'little')
+b[5] &= 0xF2
+open(sys.argv[1], 'wb').write(b)
+PY
+rm -f "$TMP/zero.wav"
+"$BIN" -S --decode "$TMP/zero.kac" "$TMP/zero.wav" >/dev/null 2>"$TMP/zero.err"
+st=$?
+if [ "$st" -eq 0 ] || [ -e "$TMP/zero.wav" ] || ! grep -Fq "rejected (error -7)" "$TMP/zero.err"; then
+    fail "a malformed zero-sample file should be rejected as a file with KAC_E_TOTAL (exit $st)"
+fi
+
+# WAV sample rate above INT_MAX must be refused, not silently encoded at 44100.
+python3 - "$WAV" "$TMP/rate.wav" <<'PY' || fail "could not build oversized-rate WAV"
+import sys
+b = bytearray(open(sys.argv[1], 'rb').read())
+b[24:28] = (0x80000000).to_bytes(4, 'little')
+open(sys.argv[2], 'wb').write(b)
+PY
+rm -f "$TMP/rate.kac" "$TMP/rate_ld.kac"
+"$BIN" -S "$TMP/rate.wav" "$TMP/rate.kac" >/dev/null 2>"$TMP/rate.err"
+st=$?
+if [ "$st" -ne 2 ] || [ -e "$TMP/rate.kac" ] || ! grep -q "too large" "$TMP/rate.err"; then
+    fail "oversized WAV sample rate should exit 2 and write nothing (exit $st)"
+fi
+"$BIN" -S --lowdelay "$TMP/rate.wav" "$TMP/rate_ld.kac" >/dev/null 2>"$TMP/rate.err"
+st=$?
+if [ "$st" -ne 2 ] || [ -e "$TMP/rate_ld.kac" ]; then
+    fail "oversized WAV sample rate with --lowdelay should exit 2 and write nothing (exit $st)"
+fi
+
+# A WAV with SampleRate 0 or a data chunk that is not a whole number of
+# 16-bit frames is not a readable WAV: the encoder must refuse it and write
+# nothing, not truncate an odd tail to its whole-frame prefix.
+python3 - "$WAV" "$TMP/mono.wav" "$TMP/rate0.wav" "$TMP/odd_mono.wav" "$TMP/odd_stereo.wav" <<'PY' || fail "could not build WAV edge fixtures"
+import struct, sys
+src, mono, rate0, odd_mono, odd_stereo = sys.argv[1:]
+def odd_tail(src_path, dst_path, extra):
+    b = bytearray(open(src_path, 'rb').read())
+    assert b[12:16] == b'fmt ' and b[36:40] == b'data', src_path
+    b += bytes([0x5a]) * extra
+    b[4:8] = struct.pack('<I', len(b) - 8)
+    b[40:44] = struct.pack('<I', len(b) - 44)
+    open(dst_path, 'wb').write(bytes(b))
+b = bytearray(open(src, 'rb').read())
+b[24:28] = struct.pack('<I', 0)
+open(rate0, 'wb').write(bytes(b))
+odd_tail(mono, odd_mono, 1)
+odd_tail(src, odd_stereo, 2)
+PY
+for spec in rate0 odd_mono odd_stereo; do
+    rm -f "$TMP/$spec.kac"
+    "$BIN" -S "$TMP/$spec.wav" "$TMP/$spec.kac" >/dev/null 2>"$TMP/$spec.err"
+    st=$?
+    if [ "$st" -eq 0 ] || [ -e "$TMP/$spec.kac" ] || ! grep -q "cannot read" "$TMP/$spec.err"; then
+        fail "$spec should be refused as unreadable WAV (exit $st)"
+    fi
+done
+
+# A data chunk above 2 GiB must parse with a 64-bit offset. The file is
+# sparse: only its headers and eight PCM bytes exist on disk. Encode it and
+# the same two stereo frames in a 44-byte WAV; the KAC bytes must be identical.
+python3 - "$TMP/bigoff.wav" "$TMP/small4.wav" <<'PY' || fail "could not build >2GB data-offset WAV"
+import struct, sys
+big, small = sys.argv[1:]
+junk = 0x90000000
+pcm = struct.pack('<hhhh', 1, -2, 3, -4)
+def riff(chunks):
+    body = b'WAVE' + chunks
+    return b'RIFF' + struct.pack('<I', len(body)) + body
+fmt = b'fmt ' + struct.pack('<IHHIIHH', 16, 1, 2, 44100, 176400, 4, 16)
+with open(small, 'wb') as f:
+    f.write(riff(fmt + b'data' + struct.pack('<I', len(pcm)) + pcm))
+with open(big, 'wb') as f:
+    f.write(b'RIFF' + struct.pack('<I', 36 + junk + 8 + 8) + b'WAVE' + fmt + b'JUNK' +
+            struct.pack('<I', junk))
+    f.seek(36 + 8 + junk)
+    f.write(b'data' + struct.pack('<I', len(pcm)) + pcm)
+PY
+rm -f "$TMP/bigoff.kac" "$TMP/small4.kac"
+"$BIN" -S "$TMP/bigoff.wav" "$TMP/bigoff.kac" || fail ">2GB data-offset WAV should encode"
+"$BIN" -S "$TMP/small4.wav" "$TMP/small4.kac" || fail "small 44-byte WAV should encode"
+cmp -s "$TMP/bigoff.kac" "$TMP/small4.kac" ||
+    fail "a >2GB data offset changed the encoded bytes"
+rm -f "$TMP/bigoff.wav" "$TMP/small4.wav"
+
+# A WAV declaring more than KAC_MAX_TOTAL frames is refused before a PCM
+# buffer is allocated. The file is sparse: only its headers are read.
+python3 - "$TMP/huge.wav" <<'PY' || fail "could not build oversized-frame WAV"
+import struct, sys
+frames = (1 << 28) + 1
+dlen = frames * 2
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'RIFF' + struct.pack('<I', 36 + dlen) + b'WAVEfmt ' +
+            struct.pack('<IHHIIHH', 16, 1, 1, 44100, 88200, 2, 16) +
+            b'data' + struct.pack('<I', dlen))
+    f.truncate(44 + dlen)
+PY
+rm -f "$TMP/huge.kac"
+"$BIN" -S "$TMP/huge.wav" "$TMP/huge.kac" >/dev/null 2>"$TMP/huge.err"
+st=$?
+if [ "$st" -eq 0 ] || [ -e "$TMP/huge.kac" ] || ! grep -q "cannot read" "$TMP/huge.err"; then
+    fail "WAV above KAC_MAX_TOTAL frames should be refused (exit $st)"
+fi
+rm -f "$TMP/huge.wav"
+
 # A tier whose slice does not fit 5 ms at the input's rate.
 "$BIN" --lowdelay 1 "$TMP/r2k.wav" "$TMP/x.kac" >/dev/null 2>"$TMP/e"
 if [ $? -ne 2 ] || ! grep -q "5 ms chunk" "$TMP/e"; then

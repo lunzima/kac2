@@ -2,6 +2,7 @@
  * Encoder SSE must match SSE recomputed from decoded samples, and repeat runs
  * must be byte-identical. The final section measures the encoder time budget:
  * the default path is asserted, brute 2 is recorded for reference only. */
+#include "wav_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,6 @@
 #include <time.h>
 #include "kac.h"
 #include "kac_test_util.h"
-#include "wav_io.h"
 
 static void check(int ok, const char *fmt, ...)
 {
@@ -756,7 +756,7 @@ static void run_budget_case(void)
         path = NULL;
 
     memset(&w, 0, sizeof w);
-    if (path && wav_read(path, &w) == 0 && w.frames > 0u && w.rate > 0u) {
+    if (path && wav_read(path, &w, KAC_MAX_TOTAL) == 0 && w.frames > 0u && w.rate > 0u) {
         pcm    = w.pcm; /* take ownership so nothing is freed twice */
         w.pcm  = NULL;
         ch     = w.channels;

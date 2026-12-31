@@ -917,6 +917,10 @@ static int open_stream(kacdec_t *restrict d, const uint8_t *restrict head, size_
     rc = kacdec_head(d, head, len, &off);
     if (rc != KAC_OK)
         return rc;
+    if (d->total != 0u)
+        return KAC_E_TOTAL;
+    if (d->data_bytes != 0u)
+        return KAC_E_SIZE;
     if (d->flags & KAC_FLAG_SEEK)
         return KAC_E_FLAGS; /* the index trails the data a stream never reaches */
     if (d->flags & KAC_FLAG_LOOP)
@@ -931,8 +935,9 @@ static int open_stream(kacdec_t *restrict d, const uint8_t *restrict head, size_
     if ((d->flags & KAC_FLAG_INIT) != 0u && (uint64_t)len < (uint64_t)off + (uint64_t)ssz)
         return KAC_E_SIZE;
 
-    /* Drop file length fields; IndexStride was validated as the chunk length.
-     * TotalSamples becomes the running fed-sample count. */
+    /* The length fields were checked zero above; IndexStride was validated as
+     * the chunk length and is dropped after framing. TotalSamples becomes the
+     * running fed-sample count. */
     d->total         = 0u;
     d->data_bytes    = 0u;
     d->index_stride  = 0u;
@@ -1015,7 +1020,11 @@ int kacdec_stream_feed(kacdec_t *restrict d, const uint8_t *restrict blk, size_t
 
 int32_t kacdec_read(kacdec_t *restrict d, int16_t *restrict out, uint32_t frames)
 {
-    if (!d || !out)
+    if (!d)
+        return KAC_E_ARG;
+    if (frames == 0u)
+        return 0; /* a zero-frame read touches nothing and needs no buffer */
+    if (!out)
         return KAC_E_ARG;
     if (d->loop_en)
         return kacdec_decode(d, out, frames, 1);
@@ -1026,10 +1035,63 @@ int32_t kacdec_read(kacdec_t *restrict d, int16_t *restrict out, uint32_t frames
     return kacdec_decode(d, out, frames, 0);
 }
 
+/* Whether every slice the forward skip would read has zero padding bits.
+ * Tiers 1..6 fill the slice; T7 leaves its low four bits unused. Read-only,
+ * so a seek that fails here has not touched the handle. */
+static int kacdec_seek_pad_ok(const kacdec_t *restrict d, uint32_t pos, uint32_t ent,
+                              uint32_t end)
+{
+    uint32_t cur = pos, tb = ent - 1u;
+
+    while (cur < end) {
+        uint32_t blk = d->total - cur;
+        uint32_t upto, nsl, sl;
+        unsigned b, n, w, c;
+        uint64_t padmask;
+
+        if (blk > kac_block_for_rate(d->sample_rate))
+            blk = kac_block_for_rate(d->sample_rate);
+        if (tb >= d->data_bytes)
+            return 0;
+        b = (unsigned)d->data[tb];
+        if (kacdec_tier_byte(d, b, 0, &n) != KAC_OK)
+            return 0;
+        if ((uint64_t)tb + 1u + (uint64_t)kacdec_slice_bytes(blk, n, d->channels) >
+            (uint64_t)d->data_bytes)
+            return 0;
+        w       = kac_tiers[(b & KAC_TIER_MASK) - 1u].w;
+        padmask = (((uint64_t)1u) << (60u - n * w)) - 1u;
+        upto    = cur + blk;
+        if (upto > end)
+            upto = end;
+        if (padmask != 0u) {
+            nsl = (upto - cur + n - 1u) / n;
+            for (sl = 0; sl < nsl; sl++) {
+                for (c = 0; c < d->channels; c++) {
+                    const uint8_t *sp = d->data + tb + 1u +
+                                        ((size_t)sl * d->channels + c) * KAC_SLICE_SIZE;
+                    if ((kac_get64(sp) & padmask) != 0u)
+                        return 0;
+                }
+            }
+        }
+        cur += blk;
+        if (cur >= end)
+            break;
+        {
+            uint64_t next = (uint64_t)tb + 1u + kacdec_slice_bytes(blk, n, d->channels);
+            if (next >= d->data_bytes)
+                return 0;
+            tb = (uint32_t)next;
+        }
+    }
+    return 1;
+}
+
 /* Validate an index entry and put the handle at the chunk it names. Returns
  * the number of samples still to decode to reach `sample`, or a negative
- * error. Kept out of kacdec_seek so its locals are dead before
- * kacdec_decode is called. */
+ * error. Nothing is written to the handle until every check has passed. Kept
+ * out of kacdec_seek so its locals are dead before kacdec_decode is called. */
 static KAC_NOINLINE int32_t kacdec_seek_point(kacdec_t *restrict d, uint32_t sample)
 {
     uint32_t k, ent, pos, len, nn;
@@ -1060,12 +1122,31 @@ static KAC_NOINLINE int32_t kacdec_seek_point(kacdec_t *restrict d, uint32_t sam
         return KAC_E_INDEX;
 
     ssz = kac_snapset_bytes(d->channels);
-    kacdec_set_block(d, pos, ent);
     {
-        int rc = kacdec_snapset_load(d, d->idx_snap + (size_t)k * ssz,
-                                     kac_mode_of_tier_byte((unsigned)d->data[ent - 1u]));
-        if (rc != KAC_OK)
+        unsigned       mode = kac_mode_of_tier_byte((unsigned)d->data[ent - 1u]);
+        const uint8_t *snap = d->idx_snap + (size_t)k * ssz;
+        unsigned       c;
+        int            rc;
+
+        /* kac_snap_load rejects exactly a reserved or mismatched mode byte;
+         * check it over every record before changing the handle. */
+        for (c = 0; c < d->channels; c++) {
+            unsigned m = snap[(size_t)c * KAC_SNAP_SIZE + 32u];
+            if ((m & KAC_MODE_RESERVED) != 0u || m != (mode & (unsigned)~KAC_MODE_RESERVED))
+                return KAC_E_SNAP;
+        }
+        if (sample > pos && !kacdec_seek_pad_ok(d, pos, ent, sample))
+            return KAC_E_DATA;
+        /* All checks are done; commit the new state. The mode loop above
+         * mirrors every rejecting condition in kac_snap_load(), so the load
+         * cannot fail here; keep the handle inert only as a defensive fallback
+         * for a future mismatch, since set_block has already touched d. */
+        kacdec_set_block(d, pos, ent);
+        rc = kacdec_snapset_load(d, snap, mode);
+        if (rc != KAC_OK) {
+            kacdec_inert(d);
             return rc;
+        }
     }
     d->pos = pos;
     return (int32_t)(sample - pos);
@@ -1082,8 +1163,18 @@ int kacdec_seek(kacdec_t *restrict d, uint32_t sample)
         return (int)skip;
     if (skip > 0) {
         int32_t got = kacdec_decode(d, NULL, (uint32_t)skip, 0);
-        if (got < 0)
+
+        /* kacdec_seek_point() pre-checked the chunk walk and T7 padding for
+         * every slice this skip reads, so a handle that passed it cannot fail
+         * here; decode() already advanced d bit by bit, and there is no small
+         * rollback for a late decode error. Treat any short result as data
+         * corruption too rather than report a partial seek as KAC_OK. */
+        if (got != skip) {
+            if (got >= 0)
+                got = KAC_E_DATA;
+            kacdec_inert(d);
             return (int)got;
+        }
     }
     return KAC_OK;
 }

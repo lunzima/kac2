@@ -583,6 +583,13 @@ int main(void)
      * chunk longer than the block must decode whole. */
     run_chunk_case(pcm, frames, ch, rate, 1, KAC_MS_LR, 20u, 900u, "T1, 20 ms chunk at 44.1 kHz");
     run_chunk_case(pcm, frames, ch, rate, 3, KAC_MS_LR, 20u, 880u, "T3, 20 ms chunk at 44.1 kHz");
+    /* Chunks longer than the file block B(rate): 960 > 840 at 44.1 kHz and
+     * 960 > 120 at 8 kHz. They must decode whole, never walk to the file's
+     * DataBytes end. */
+    run_chunk_case(pcm, frames, ch, rate, 3, KAC_MS_LR, 1000u, 960u,
+                   "T3, 960-sample chunk at 44.1 kHz");
+    run_chunk_case(pcm, frames, ch, 8000u, 3, KAC_MS_LR, 1000u, 960u,
+                   "T3, 960-sample chunk at 8 kHz");
     run_switch_case(pcm, frames, ch, 48000u, "T2 to T3 between chunks");
 
     printf("== feed contract ==\n");
@@ -616,6 +623,19 @@ int main(void)
             kacdec_set_loop(&d, 1);
             check(kacdec_read(&d, sink, 4u) == KAC_E_NOLOOP,
                   "loop mode on a stream reports at the read");
+            kacdec_set_loop(&d, 0);
+
+            /* A zero-frame read is a no-op: no output buffer is needed, the
+             * loop check is not entered and the loaded chunk stays put. */
+            check(kacdec_read(&d, NULL, 0u) == 0, "a zero-frame read needs no buffer");
+            check(kacdec_read(&d, sink, 0u) == 0, "a zero-frame read returns 0");
+            check(d.pos == 0u && d.total > 0u, "a zero-frame read leaves the position alone");
+            kacdec_set_loop(&d, 1);
+            check(kacdec_read(&d, sink, 0u) == 0, "a zero-frame loop read returns 0");
+            kacdec_set_loop(&d, 0);
+            check(kacdec_read(&d, sink, 1u) == 1,
+                  "the fed chunk still decodes after zero-frame reads");
+            check(kacdec_read(&d, NULL, 1u) == KAC_E_ARG, "a real read needs an output buffer");
             kacdec_close(&d);
 
             /* A failed open leaves an inert handle, not the previous stream. */
@@ -704,6 +724,22 @@ int main(void)
                 kacdec_init(&d);
                 check(kacdec_stream_open(&d, head, s.headlen) == KAC_E_INDEX,
                       "a chunk longer than one block is refused");
+            }
+
+            /* A stream preamble must state zero file lengths; nonzero values
+             * are refused rather than overwritten by the zero initialisation. */
+            {
+                uint8_t head[KAC_HDR_SIZE];
+                memcpy(head, s.head, KAC_HDR_SIZE);
+                head[12] = 1u;
+                kacdec_init(&d);
+                check(kacdec_stream_open(&d, head, KAC_HDR_SIZE) == KAC_E_TOTAL,
+                      "a stream preamble with TotalSamples is refused");
+                memcpy(head, s.head, KAC_HDR_SIZE);
+                head[24] = 1u;
+                kacdec_init(&d);
+                check(kacdec_stream_open(&d, head, KAC_HDR_SIZE) == KAC_E_SIZE,
+                      "a stream preamble with DataBytes is refused");
             }
             stream_enc_free(&s);
         }

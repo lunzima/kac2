@@ -32,6 +32,7 @@
  * This file only measures. It encodes no stream and is not part of the codec
  * build.
  */
+#include "wav_io.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,7 +41,6 @@
 #include <sys/stat.h>
 
 #include "kac_internal.h"
-#include "wav_io.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -970,7 +970,7 @@ static int mc_cmp(const char *pa, const char *pb, int blocks)
     double   sse = 0;
     int32_t  peak = 0;
 
-    if (wav_read(pa, &a) || wav_read(pb, &b)) {
+    if (wav_read(pa, &a, KAC_MAX_TOTAL) || wav_read(pb, &b, KAC_MAX_TOTAL)) {
         fprintf(stderr, "kac_measure: cannot read both inputs\n");
         return 1;
     }
@@ -1247,7 +1247,7 @@ int main(int argc, char **argv)
         }
         if (tag_override)
             c.tag = tag_override;
-        if (wav_read(c.track, &w)) {
+        if (wav_read(c.track, &w, KAC_MAX_TOTAL)) {
             fprintf(stderr, "kac_measure: cannot read %s\n", c.track);
             return 1;
         }

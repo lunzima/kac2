@@ -1,6 +1,7 @@
 /* kac -- KAC encoder and decoder command line.
  * Encoding: kac [options] in.wav [out.kac]
  * Decoding: kac --decode [options] in.kac [out.wav] */
+#include "wav_io.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
@@ -9,7 +10,6 @@
 #include <string.h>
 #include <time.h>
 #include "kac.h"
-#include "wav_io.h"
 
 #define KAC_CHUNK_FRAMES 4096u
 
@@ -772,6 +772,8 @@ static int do_lowdelay(const kac_opts *o, const kac_wav *w, uint32_t frames)
     kac_init(&g);
     if (o->silent)
         kac_set_report(&g, 0);
+    if (w->rate > 0x7fffffffu)
+        goto bad;
     if (kac_set_num_channels(&g, (int)w->channels) != 0 ||
         kac_set_in_samplerate(&g, (int)w->rate) != 0)
         goto bad;
@@ -985,13 +987,14 @@ static int do_encode(const kac_opts *o)
     int          lim_held = 0; /* the two ends crossed and the window is one tier */
 
     prog.on = 0;
-    if (wav_read(o->in, &w) != 0) {
+    if (wav_read(o->in, &w, KAC_MAX_TOTAL) != 0) {
         fprintf(stderr, "kac: cannot read %s (needs 16 bit PCM, 1 or 2 channels)\n", o->in);
         return 1;
     }
     frames = w.frames;
-    if (w.rate == 0) {
-        fprintf(stderr, "kac: %s states a sample rate of 0\n", o->in);
+    if (w.rate > 0x7fffffffu) {
+        fprintf(stderr, "kac: %s states a sample rate of %u that is too large\n", o->in, w.rate);
+        rc = 2;
         goto done;
     }
     if (o->limit != 0 && o->limit < frames)
@@ -1000,10 +1003,11 @@ static int do_encode(const kac_opts *o)
         /* One channel out of two: their average, the mid the coded form
          * already builds. The read is in front of the write, so the buffer
          * converts in place. */
-        uint32_t i;
+        size_t i;
 
         for (i = 0; i < frames; i++)
-            w.pcm[i] = (int16_t)(((int32_t)w.pcm[2u * i] + (int32_t)w.pcm[2u * i + 1u]) >> 1);
+            w.pcm[i] =
+                (int16_t)(((int32_t)w.pcm[(size_t)2u * i] + (int32_t)w.pcm[(size_t)2u * i + 1u]) >> 1);
         w.channels = 1;
     }
     /* Failures from here go through `done`, which releases what has been taken.
@@ -1031,8 +1035,12 @@ static int do_encode(const kac_opts *o)
     kac_init(&g);
     if (o->silent)
         kac_set_report(&g, 0);
-    kac_set_num_channels(&g, (int)w.channels);
-    kac_set_in_samplerate(&g, (int)w.rate);
+    if (kac_set_num_channels(&g, (int)w.channels) != 0 ||
+        kac_set_in_samplerate(&g, (int)w.rate) != 0) {
+        fprintf(stderr, "kac: invalid configuration\n");
+        rc = 2;
+        goto done;
+    }
     if (o->have_v || o->def_v)
         kac_set_vbr(&g, KAC_VBR_V, opts_rung1000(o) / 1000.0);
     else if (o->abr > 0.0 || o->abr_bps > 0.0) {
@@ -1273,6 +1281,28 @@ static uint32_t le32(const unsigned char *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* The header rules a stream's chunks must follow, matching the decoder's
+ * kacdec_tier_byte(): bit 6 is reserved, the coded form needs a stereo stream
+ * that declares MS, and chunk 0 repeats the header Tier byte exactly. */
+static int stream_chunk_tier(const kacdec_t *d, unsigned b, int first, unsigned *n)
+{
+    unsigned tier = b & KAC_TIER_MASK;
+
+    if ((b & KAC_BLOCK_RESERVED) != 0u || tier < (unsigned)KAC_TIER_MIN)
+        return KAC_E_TIER;
+    if ((b & KAC_BLOCK_MS) != 0u) {
+        if (!(d->flags & KAC_FLAG_MS) || d->channels != KAC_MAX_CHANNELS ||
+            (b & KAC_BLOCK_XCROSS) != 0u)
+            return KAC_E_TIER;
+    }
+    if ((b & KAC_BLOCK_XCROSS) != 0u && d->channels != KAC_MAX_CHANNELS)
+        return KAC_E_TIER;
+    if (first && b != (unsigned)d->tier_byte)
+        return KAC_E_TIER;
+    *n = kac_tiers[tier - 1u].n;
+    return KAC_OK;
+}
+
 /* Decode a stream: every chunk but the last holds the sample count the preamble
  * states, and its slice count follows from that and its own tier byte. The last
  * chunk is whatever is left. Returns a process exit code. */
@@ -1293,19 +1323,15 @@ static int do_stream_decode(const kac_opts *o, kacdec_t *restrict d, const uint8
         fprintf(stderr, "kac: %s is too short for a stream preamble\n", o->in);
         return 1;
     }
-    hlen = KAC_HDR_SIZE + ((image[5] & KAC_FLAG_INIT) ? kac_snapset_bytes(image[6]) : (size_t)0);
-    if (hlen > len) {
-        fprintf(stderr, "kac: %s is too short for its preamble\n", o->in);
-        return 1;
-    }
     {
-        int orc = kacdec_stream_open(d, image, hlen);
+        int orc = kacdec_stream_open(d, image, len);
 
         if (orc != KAC_OK) {
             fprintf(stderr, "kac: %s rejected (error %d)\n", o->in, orc);
             return 1;
         }
     }
+    hlen = KAC_HDR_SIZE + ((d->flags & KAC_FLAG_INIT) ? kac_snapset_bytes(d->channels) : (size_t)0);
     if (o->loops > 0) {
         fprintf(stderr, "kac: a stream has no loop region\n");
         return 1;
@@ -1321,19 +1347,22 @@ static int do_stream_decode(const kac_opts *o, kacdec_t *restrict d, const uint8
      * sender's final (short) chunk. */
     for (pos = hlen; pos < len;) {
         size_t   avail = len - pos;
-        unsigned t     = image[pos] & KAC_TIER_MASK;
-        unsigned n, full, nsl;
+        unsigned t, n, full, nsl;
         size_t   bytes;
+        int      trc;
 
-        if (t < KAC_TIER_MIN || t > KAC_TIER_MAX) {
-            fprintf(stderr, "kac: chunk at byte %zu carries tier %u\n", pos, t);
-            rc = 2;
+        trc = stream_chunk_tier(d, (unsigned)image[pos], nk == 0u, &n);
+        if (trc != KAC_OK) {
+            fprintf(stderr, "kac: chunk at byte %zu rejected (error %d)\n", pos, trc);
+            rc = 1;
             goto done;
         }
-        n = (unsigned)kac_tiers[t - 1u].n;
+        t = (unsigned)image[pos] & KAC_TIER_MASK;
         if (chunk_samples % n != 0u) {
-            fprintf(stderr, "kac: a %u-sample chunk is not a whole number of T%u slices (N = %u)\n",
-                    chunk_samples, t, n);
+            fprintf(stderr,
+                    "kac: a %u-sample chunk is not a whole number of T%u slices (N = %u) "
+                    "rejected (error %d)\n",
+                    chunk_samples, t, n, KAC_E_INDEX);
             rc = 2;
             goto done;
         }
@@ -1343,21 +1372,23 @@ static int do_stream_decode(const kac_opts *o, kacdec_t *restrict d, const uint8
             bytes = 1u + (size_t)nsl * KAC_SLICE_SIZE * ch;
         } else {
             if ((avail - 1u) % ((size_t)KAC_SLICE_SIZE * ch) != 0u) {
-                fprintf(stderr, "kac: the last chunk at byte %zu is not whole slices\n", pos);
+                fprintf(stderr, "kac: the last chunk at byte %zu is not whole slices (error %d)\n",
+                        pos, KAC_E_SIZE);
                 rc = 2;
                 goto done;
             }
             nsl   = (unsigned)((avail - 1u) / ((size_t)KAC_SLICE_SIZE * ch));
             bytes = avail;
             if (nsl == 0u || nsl > full) {
-                fprintf(stderr, "kac: the last chunk at byte %zu has %u slices\n", pos, nsl);
+                fprintf(stderr, "kac: the last chunk at byte %zu has %u slices (error %d)\n", pos,
+                        nsl, KAC_E_SIZE);
                 rc = 2;
                 goto done;
             }
         }
         if ((uint64_t)total + (uint64_t)nsl * n > (uint64_t)KAC_MAX_TOTAL) {
-            fprintf(stderr, "kac: the stream is longer than the format allows\n");
-            rc = 2;
+            fprintf(stderr, "kac: chunk at byte %zu rejected (error %d)\n", pos, KAC_E_TOTAL);
+            rc = 1;
             goto done;
         }
         total += nsl * n;
@@ -1391,6 +1422,45 @@ static int do_stream_decode(const kac_opts *o, kacdec_t *restrict d, const uint8
         goto done;
     }
 
+    /* Decode the whole stream once before creating the output, so a chunk or
+     * slice the feed refuses is reported with its own code and no partial WAV
+     * is left behind. */
+    {
+        uint32_t vdone = 0;
+
+        for (i = 0; i < nk; i++) {
+            int32_t got;
+            int     frc = kacdec_stream_feed(d, image + off[i], blen[i]);
+
+            if (frc != KAC_OK) {
+                fprintf(stderr, "kac: chunk %u rejected (error %d)\n", i, frc);
+                rc = 1;
+                goto done;
+            }
+            while ((got = kacdec_read(d, pcm, KAC_CHUNK_FRAMES)) > 0)
+                vdone += (uint32_t)got;
+            if (got < 0) {
+                fprintf(stderr, "kac: decode failed (%d)\n", got);
+                rc = 1;
+                goto done;
+            }
+        }
+        if (vdone != total) {
+            fprintf(stderr, "kac: stream decoded %u of %u frames\n", vdone, total);
+            rc = 1;
+            goto done;
+        }
+        {
+            int orc = kacdec_stream_open(d, image, len);
+
+            if (orc != KAC_OK) {
+                fprintf(stderr, "kac: %s rejected (error %d)\n", o->in, orc);
+                rc = 1;
+                goto done;
+            }
+        }
+    }
+
     if (!o->silent) {
         char desc[64];
         stream_desc(desc, sizeof desc, rate, ch);
@@ -1408,18 +1478,26 @@ static int do_stream_decode(const kac_opts *o, kacdec_t *restrict d, const uint8
     }
     for (i = 0; i < nk; i++) {
         int32_t got;
+        int     frc = kacdec_stream_feed(d, image + off[i], blen[i]);
 
-        if (kacdec_stream_feed(d, image + off[i], blen[i]) != KAC_OK) {
-            fprintf(stderr, "kac: chunk %u rejected\n", i);
+        if (frc != KAC_OK) {
+            fprintf(stderr, "kac: chunk %u rejected (error %d)\n", i, frc);
+            rc = 1;
             goto done;
         }
         while ((got = kacdec_read(d, pcm, KAC_CHUNK_FRAMES)) > 0) {
             if (wav_write_frames(f, pcm, (uint32_t)got, ch) != 0) {
                 fprintf(stderr, "kac: cannot write %s\n", o->out);
+                rc = 1;
                 goto done;
             }
             done += (uint32_t)got;
             progress_set(&prog, done);
+        }
+        if (got < 0) {
+            fprintf(stderr, "kac: decode failed (%d)\n", got);
+            rc = 1;
+            goto done;
         }
     }
     progress_finish(&prog);
@@ -1473,9 +1551,13 @@ static int do_decode(const kac_opts *o)
     f = NULL;
 
     kacdec_init(&d);
-    /* A stream states no length: TotalSamples and DataBytes are zero, and its
-     * chunk's sample count is in IndexStride. */
-    if (fsz >= (long)KAC_HDR_SIZE && le32(image + 12) == 0u && le32(image + 24) == 0u) {
+    /* A stream states no length: TotalSamples, DataBytes and IndexEntries are
+     * zero, there is no index or loop, and the chunk's sample count is in
+     * IndexStride. A zero-sample file that does not have this whole shape is
+     * handed to kacdec_open() and rejected there as a file. */
+    if (fsz >= (long)KAC_HDR_SIZE && le32(image + 12) == 0u && le32(image + 24) == 0u &&
+        le32(image + 32) == 0u && le32(image + 28) >= 1u && le32(image + 28) <= KAC_CHUNK_SAMPLES &&
+        (image[5] & (KAC_FLAG_SEEK | KAC_FLAG_LOOP)) == 0u) {
         rc = do_stream_decode(o, &d, image, (size_t)fsz);
         goto done;
     }

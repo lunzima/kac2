@@ -2,10 +2,25 @@
 #ifndef KAC_WAV_IO_H
 #define KAC_WAV_IO_H
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+/* The Windows CRT exposes 64-bit file positions through <stdio.h>. */
+#else
+#if !defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE < 200112L)
+#undef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#if !defined(_WIN32) || defined(__CYGWIN__)
+#include <sys/types.h>
+#endif
 
 #if defined(__GNUC__)
 #define KAC_WAV_UNUSED __attribute__((unused))
@@ -52,109 +67,163 @@ static KAC_WAV_UNUSED void wav_free(kac_wav *w)
     }
 }
 
-/* Returns 0, or -1 for anything that is not 16 bit PCM in a RIFF/WAVE file. */
-static KAC_WAV_UNUSED int wav_read(const char *path, kac_wav *w)
+/* 64-bit stdio positions: _fseeki64/_ftelli64 on Windows, fseeko/ftello elsewhere. */
+static KAC_WAV_UNUSED int wav_seek(FILE *f, uint64_t off, int whence)
 {
-    FILE    *f;
-    long     sz;
-    uint8_t *b;
-    uint32_t q, dlen = 0, rate = 0;
-    uint8_t *data = NULL;
-    unsigned ch   = 0;
-    int      bits = 0, tag = 0;
+    if (off > (uint64_t)INT64_MAX)
+        return -1;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return _fseeki64(f, (int64_t)off, whence) == 0 ? 0 : -1;
+#else
+    return fseeko(f, (off_t)off, whence) == 0 ? 0 : -1;
+#endif
+}
 
+static KAC_WAV_UNUSED int64_t wav_tell(FILE *f)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return (int64_t)_ftelli64(f);
+#else
+    return (int64_t)ftello(f);
+#endif
+}
+
+/* Parse a RIFF/WAVE stream positioned at its start without closing f. Returns
+ * 0, or -1 for anything that is not 16 bit PCM in a RIFF/WAVE file, when the
+ * data chunk is not a whole number of 16-bit frames, or when it holds more
+ * than max_frames frames. */
+static KAC_WAV_UNUSED int wav_read_file(FILE *f, kac_wav *w, uint32_t max_frames)
+{
+    int64_t  end;
+    uint64_t sz, data_off = 0, q;
+    uint32_t dlen = 0, rate = 0, frames;
+    unsigned ch   = 0;
+    int      bits = 0, tag = 0, have_data = 0;
+    uint8_t  hdr[12], ck[8], fmt[16];
+
+    if (!f || !w)
+        return -1;
     memset(w, 0, sizeof *w);
-    f = fopen(path, "rb");
-    if (!f)
+    if (wav_seek(f, 0u, SEEK_END) != 0)
         return -1;
-    if (fseek(f, 0, SEEK_END)) {
-        fclose(f);
+    end = wav_tell(f);
+    if (end < 44)
         return -1;
-    }
-    sz = ftell(f);
-    if (sz < 44 || fseek(f, 0, SEEK_SET)) {
-        fclose(f);
+    sz = (uint64_t)end;
+    if (wav_seek(f, 0u, SEEK_SET) != 0 || fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) ||
+        memcmp(hdr + 8, "WAVE", 4))
         return -1;
-    }
-    b = (uint8_t *)malloc((size_t)sz);
-    if (!b) {
-        fclose(f);
-        return -1;
-    }
-    if (fread(b, 1, (size_t)sz, f) != (size_t)sz) {
-        free(b);
-        fclose(f);
-        return -1;
-    }
-    fclose(f);
-    if (memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) {
-        free(b);
-        return -1;
-    }
-    for (q = 12; q + 8 <= (uint32_t)sz;) {
-        uint32_t csz  = wav_g32(b + q + 4);
-        uint8_t *body = b + q + 8;
-        if ((uint64_t)q + 8 + csz > (uint32_t)sz)
+    for (q = 12; q + 8u <= sz;) {
+        uint32_t csz;
+        if (wav_seek(f, q, SEEK_SET) != 0 || fread(ck, 1, 8, f) != 8)
             break;
-        if (!memcmp(b + q, "fmt ", 4) && csz >= 16) {
-            tag  = wav_g16(body);
-            ch   = wav_g16(body + 2);
-            rate = wav_g32(body + 4);
-            bits = wav_g16(body + 14);
-        } else if (!memcmp(b + q, "data", 4)) {
-            data = body;
-            dlen = csz;
+        csz = wav_g32(ck + 4);
+        if (q + 8u + (uint64_t)csz > sz)
+            break;
+        if (!memcmp(ck, "fmt ", 4) && csz >= 16) {
+            if (fread(fmt, 1, 16, f) != 16)
+                break;
+            tag  = wav_g16(fmt);
+            ch   = wav_g16(fmt + 2);
+            rate = wav_g32(fmt + 4);
+            bits = wav_g16(fmt + 14);
+        } else if (!memcmp(ck, "data", 4)) {
+            data_off  = q + 8u;
+            dlen      = csz;
+            have_data = 1;
         }
-        q += 8 + csz + (csz & 1u);
+        q += 8u + (uint64_t)csz + (uint64_t)(csz & 1u);
     }
-    if (!data || tag != 1 || bits != 16 || ch < 1 || ch > 2) {
-        free(b);
+    if (!have_data || tag != 1 || bits != 16 || ch < 1 || ch > 2 || rate == 0u ||
+        dlen % (2u * ch) != 0u)
         return -1;
-    }
-    w->frames   = dlen / (2u * ch);
+    frames = dlen / (2u * ch);
+    if (frames > max_frames)
+        return -1;
+    w->frames   = frames;
     w->channels = ch;
     w->rate     = rate;
     w->pcm      = (int16_t *)malloc((size_t)w->frames * ch * sizeof(int16_t));
-    if (!w->pcm) {
-        free(b);
-        return -1;
-    }
+    if (!w->pcm)
+        goto fail;
+    if (wav_seek(f, data_off, SEEK_SET) != 0)
+        goto fail;
     {
-        uint32_t i, n = w->frames * ch;
-        for (i = 0; i < n; i++)
-            w->pcm[i] = (int16_t)wav_g16(data + 2 * i);
+        size_t  i, n = (size_t)w->frames * ch, k;
+        uint8_t buf[512];
+
+        for (i = 0; i < n;) {
+            size_t take = n - i;
+
+            if (take > 256u)
+                take = 256u;
+            if (fread(buf, 2, take, f) != take)
+                goto fail;
+            for (k = 0; k < take; k++)
+                w->pcm[i + k] = (int16_t)wav_g16(buf + 2u * k);
+            i += take;
+        }
     }
-    free(b);
     return 0;
+fail:
+    wav_free(w);
+    memset(w, 0, sizeof *w);
+    return -1;
+}
+
+/* Returns 0, or -1 for anything that is not 16 bit PCM in a RIFF/WAVE file,
+ * when the data chunk is not a whole number of frames, when the sample rate is
+ * zero, or when it holds more than max_frames frames. */
+static KAC_WAV_UNUSED int wav_read(const char *path, kac_wav *w, uint32_t max_frames)
+{
+    FILE *f;
+    int   rc;
+
+    if (!w)
+        return -1;
+    memset(w, 0, sizeof *w);
+    if (!path)
+        return -1;
+    f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    rc = wav_read_file(f, w, max_frames);
+    fclose(f);
+    return rc;
 }
 
 static KAC_WAV_UNUSED int wav_write_header(FILE *f, uint32_t frames, unsigned ch, uint32_t rate)
 {
     uint8_t  h[44];
-    uint32_t dbytes = frames * ch * 2u;
+    uint64_t dbytes, byterate;
 
+    if (ch < 1u || ch > 2u)
+        return -1;
+    dbytes   = (uint64_t)frames * ch * 2u;
+    byterate = (uint64_t)rate * ch * 2u;
+    if (dbytes + 36u > 0xffffffffu || byterate > 0xffffffffu)
+        return -1;
     memcpy(h, "RIFF", 4);
-    wav_p32(h + 4, 36u + dbytes);
+    wav_p32(h + 4, (uint32_t)(36u + dbytes));
     memcpy(h + 8, "WAVE", 4);
     memcpy(h + 12, "fmt ", 4);
     wav_p32(h + 16, 16);
     wav_p16(h + 20, 1);
     wav_p16(h + 22, (uint16_t)ch);
     wav_p32(h + 24, rate);
-    wav_p32(h + 28, rate * ch * 2u);
+    wav_p32(h + 28, (uint32_t)byterate);
     wav_p16(h + 32, (uint16_t)(ch * 2));
     wav_p16(h + 34, 16);
     memcpy(h + 36, "data", 4);
-    wav_p32(h + 40, dbytes);
+    wav_p32(h + 40, (uint32_t)dbytes);
     return (fwrite(h, 1, 44, f) == 44) ? 0 : -1;
 }
 
 static KAC_WAV_UNUSED int wav_write_frames(FILE *f, const int16_t *pcm, uint32_t frames,
                                            unsigned ch)
 {
-    uint32_t i, n = frames * ch;
-    uint8_t  buf[512];
-    uint32_t k = 0;
+    size_t  i, n = (size_t)frames * ch, k = 0;
+    uint8_t buf[512];
 
     for (i = 0; i < n; i++) {
         wav_p16(buf + 2 * k, (uint16_t)pcm[i]);

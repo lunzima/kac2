@@ -260,6 +260,10 @@ static inline unsigned kac_order_of_mode(unsigned mode)
  * signed 32-bit. Encoders must not exceed it; decoders must reject it. */
 #define KAC_MAX_TOTAL (1u << 28)
 
+/* A full stereo frame count at that ceiling: its int16 byte size stays inside
+ * 32 bits, so (size_t)frames * channels never overflows on any target. */
+typedef char kac_assert_frames_ch[(KAC_MAX_TOTAL * KAC_MAX_CHANNELS * 2u <= 0xffffffffu) ? 1 : -1];
+
 /* Negative return codes shared by both ends. */
 enum {
     KAC_OK        = 0,

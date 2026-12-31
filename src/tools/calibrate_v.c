@@ -23,11 +23,11 @@
  * setup the tests use (tests/kac_test_util.h), i.e. from the implementation
  * that ships.
  */
+#include "wav_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "wav_io.h"
 #include "../tests/kac_test_util.h"
 
 #define NTRACKS 9
@@ -174,7 +174,7 @@ int main(int argc, char **argv)
         if (only && strcmp(only, k_tracks[i]))
             continue;
         snprintf(path, sizeof path, "%s/%s.wav", dir, k_tracks[i]);
-        if (wav_read(path, &w[i]) != 0) {
+        if (wav_read(path, &w[i], KAC_MAX_TOTAL) != 0) {
             fprintf(stderr, "calibrate_v: cannot read %s\n", path);
             return 1;
         }
