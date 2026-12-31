@@ -1183,7 +1183,8 @@ static int64_t refine_slice(const kac_est *restrict e0, const kac_ctx *restrict 
     const unsigned nq = 1u << w;
     int32_t        step, base, half;
     uint32_t       recip;
-    kac_est        bp[KAC_BEAM_WIDTH], np[KAC_BEAM_WIDTH];
+    kac_est        ba[KAC_BEAM_WIDTH], nb[KAC_BEAM_WIDTH];
+    kac_est       *bp = ba, *np = nb;
     int64_t        bs[KAC_BEAM_WIDTH], ns[KAC_BEAM_WIDTH];
     unsigned       bn[KAC_BEAM_WIDTH], nn[KAC_BEAM_WIDTH];
     unsigned char  cp[KAC_BEAM_WIDTH], cs[KAC_BEAM_WIDTH];
@@ -1257,16 +1258,19 @@ static int64_t refine_slice(const kac_est *restrict e0, const kac_ctx *restrict 
             npath = 1u;
         /* Only the states that reach the frontier pay for the weight update. */
         for (p = 0u; p < npath; p++) {
-            kac_est nx = bp[cp[p]];
-
-            kac_est_step(&nx, cx, pp[cp[p]], cr[p], ll);
-            np[p]   = nx;
+            np[p] = bp[cp[p]];
+            kac_est_step(&np[p], cx, pp[cp[p]], cr[p], ll);
             nn[p]   = tn;
             trp[tn] = bn[cp[p]];
             trs[tn] = cs[p];
             tn++;
         }
-        memcpy(bp, np, (size_t)npath * sizeof bp[0]);
+        {
+            kac_est *swap = bp;
+
+            bp = np;
+            np = swap;
+        }
         memcpy(bs, ns, (size_t)npath * sizeof bs[0]);
         memcpy(bn, nn, (size_t)npath * sizeof bn[0]);
     }
