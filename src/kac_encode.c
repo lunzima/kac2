@@ -1047,11 +1047,9 @@ typedef struct {
  * make the encoder's reconstruction drift from the decoder's. */
 static inline int32_t kac_est_pred(const kac_est *restrict s, const kac_ctx *restrict x)
 {
-    int64_t  acc = 0;
-    unsigned k, first = KAC_TAPS - x->order;
+    int64_t  acc = kac_own_dot(&s->c, x->order);
+    unsigned k;
 
-    for (k = first; k < KAC_TAPS; k++)
-        acc += (int64_t)s->c.w[k] * (int64_t)s->c.h[k];
     if (x->xon)
         for (k = 0; k < KAC_XTAPS; k++)
             acc += (int64_t)s->x.w[k] * (int64_t)s->x.h[k];

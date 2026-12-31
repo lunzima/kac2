@@ -443,13 +443,22 @@ static inline int32_t kac_step_dz(int32_t residual)
 }
 
 /* The 4/N step scale: the total weight change per sample stays comparable as
- * the tap count changes. Order 4 is the identity; the division truncates
- * toward zero, as C99 `/` does. */
+ * the tap count changes. Each order has its own constant scale; the division
+ * truncates toward zero, as C99 `/` does. */
 static inline int32_t kac_step_scale(int32_t d, unsigned order)
 {
-    if (order == 4u)
+    switch (order) {
+    case 2u:
+        return d * 2;
+    case 4u:
         return d;
-    return (int32_t)(((int64_t)d * 4) / (int64_t)order);
+    case 6u:
+        return (int32_t)(((int64_t)d * 4) / 6);
+    case 8u:
+        return d / 2;
+    default:
+        return (int32_t)(((int64_t)d * 4) / (int64_t)order);
+    }
 }
 
 /* Own prediction at any order. The encoder's searches run this form, where the
@@ -463,6 +472,31 @@ static inline int32_t kac_predict_ord(const kac_ch *restrict c, unsigned order)
     for (k = first; k < KAC_TAPS; k++)
         acc += (int64_t)c->w[k] * (int64_t)c->h[k];
     return (int32_t)(acc >> KAC_PRED_SHIFT);
+}
+
+/* Own prediction sum before the shift, for the search paths.
+ * The live taps are the newest order; orders 2, 4, 6 and 8 are fixed tap
+ * sets, and every product is widened before it is added. */
+static inline int64_t kac_own_dot(const kac_ch *restrict c, unsigned order)
+{
+    switch (order) {
+    case 2u:
+        return (int64_t)c->w[6] * c->h[6] + (int64_t)c->w[7] * c->h[7];
+    case 4u:
+        return (int64_t)c->w[4] * c->h[4] + (int64_t)c->w[5] * c->h[5] +
+               (int64_t)c->w[6] * c->h[6] + (int64_t)c->w[7] * c->h[7];
+    case 6u:
+        return (int64_t)c->w[2] * c->h[2] + (int64_t)c->w[3] * c->h[3] +
+               (int64_t)c->w[4] * c->h[4] + (int64_t)c->w[5] * c->h[5] +
+               (int64_t)c->w[6] * c->h[6] + (int64_t)c->w[7] * c->h[7];
+    case 8u:
+        return (int64_t)c->w[0] * c->h[0] + (int64_t)c->w[1] * c->h[1] +
+               (int64_t)c->w[2] * c->h[2] + (int64_t)c->w[3] * c->h[3] +
+               (int64_t)c->w[4] * c->h[4] + (int64_t)c->w[5] * c->h[5] +
+               (int64_t)c->w[6] * c->h[6] + (int64_t)c->w[7] * c->h[7];
+    default:
+        return 0;
+    }
 }
 
 /* The cross term: four taps over the left channel's dequantized residual
@@ -493,16 +527,76 @@ static inline void kac_xch_push(kac_xch *restrict x, int32_t level)
     x->h[KAC_XTAPS - 1u] = (int16_t)level;
 }
 
-/* Own weights of a live tap set adapt from the residual. */
+/* Own weights of a live tap set adapt from the residual. Orders 2, 4, 6 and 8
+ * each name a fixed tap suffix, so every tap is updated without a trip count
+ * that follows the order. */
 static inline void kac_own_adapt(kac_ch *restrict c, unsigned order, int32_t residual)
 {
-    int32_t  d = kac_step_scale(kac_step_dz(residual), order);
-    unsigned k, first = KAC_TAPS - order;
+    int32_t dz = kac_step_dz(residual);
 
-    for (k = first; k < KAC_TAPS; k++) {
-        int32_t st = (c->h[k] < 0) ? -d : d;
+    switch (order) {
+    case 2u: {
+        int32_t d  = kac_step_scale(dz, 2u);
+        int32_t d6 = (c->h[6] < 0) ? -d : d;
+        int32_t d7 = (c->h[7] < 0) ? -d : d;
 
-        c->w[k] = (int16_t)kac_sat_w((int32_t)c->w[k] + st);
+        c->w[6] = (int16_t)kac_sat_w((int32_t)c->w[6] + d6);
+        c->w[7] = (int16_t)kac_sat_w((int32_t)c->w[7] + d7);
+        break;
+    }
+    case 4u: {
+        int32_t d  = kac_step_scale(dz, 4u);
+        int32_t d4 = (c->h[4] < 0) ? -d : d;
+        int32_t d5 = (c->h[5] < 0) ? -d : d;
+        int32_t d6 = (c->h[6] < 0) ? -d : d;
+        int32_t d7 = (c->h[7] < 0) ? -d : d;
+
+        c->w[4] = (int16_t)kac_sat_w((int32_t)c->w[4] + d4);
+        c->w[5] = (int16_t)kac_sat_w((int32_t)c->w[5] + d5);
+        c->w[6] = (int16_t)kac_sat_w((int32_t)c->w[6] + d6);
+        c->w[7] = (int16_t)kac_sat_w((int32_t)c->w[7] + d7);
+        break;
+    }
+    case 6u: {
+        int32_t d  = kac_step_scale(dz, 6u);
+        int32_t d2 = (c->h[2] < 0) ? -d : d;
+        int32_t d3 = (c->h[3] < 0) ? -d : d;
+        int32_t d4 = (c->h[4] < 0) ? -d : d;
+        int32_t d5 = (c->h[5] < 0) ? -d : d;
+        int32_t d6 = (c->h[6] < 0) ? -d : d;
+        int32_t d7 = (c->h[7] < 0) ? -d : d;
+
+        c->w[2] = (int16_t)kac_sat_w((int32_t)c->w[2] + d2);
+        c->w[3] = (int16_t)kac_sat_w((int32_t)c->w[3] + d3);
+        c->w[4] = (int16_t)kac_sat_w((int32_t)c->w[4] + d4);
+        c->w[5] = (int16_t)kac_sat_w((int32_t)c->w[5] + d5);
+        c->w[6] = (int16_t)kac_sat_w((int32_t)c->w[6] + d6);
+        c->w[7] = (int16_t)kac_sat_w((int32_t)c->w[7] + d7);
+        break;
+    }
+    case 8u: {
+        int32_t d  = kac_step_scale(dz, 8u);
+        int32_t d0 = (c->h[0] < 0) ? -d : d;
+        int32_t d1 = (c->h[1] < 0) ? -d : d;
+        int32_t d2 = (c->h[2] < 0) ? -d : d;
+        int32_t d3 = (c->h[3] < 0) ? -d : d;
+        int32_t d4 = (c->h[4] < 0) ? -d : d;
+        int32_t d5 = (c->h[5] < 0) ? -d : d;
+        int32_t d6 = (c->h[6] < 0) ? -d : d;
+        int32_t d7 = (c->h[7] < 0) ? -d : d;
+
+        c->w[0] = (int16_t)kac_sat_w((int32_t)c->w[0] + d0);
+        c->w[1] = (int16_t)kac_sat_w((int32_t)c->w[1] + d1);
+        c->w[2] = (int16_t)kac_sat_w((int32_t)c->w[2] + d2);
+        c->w[3] = (int16_t)kac_sat_w((int32_t)c->w[3] + d3);
+        c->w[4] = (int16_t)kac_sat_w((int32_t)c->w[4] + d4);
+        c->w[5] = (int16_t)kac_sat_w((int32_t)c->w[5] + d5);
+        c->w[6] = (int16_t)kac_sat_w((int32_t)c->w[6] + d6);
+        c->w[7] = (int16_t)kac_sat_w((int32_t)c->w[7] + d7);
+        break;
+    }
+    default:
+        break;
     }
 }
 
