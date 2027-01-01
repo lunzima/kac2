@@ -34,9 +34,10 @@ grep -nE 'getenv|environ' kac_encode.c kac_decode.c kac_internal.h kac.h kac.c \
 echo
 echo "=== 3. non ASCII characters in the delivered tree ==="
 # Every file, not a list of suffixes: the rule is about the delivered tree, and
-# a suffix list would miss whatever carries none. Only the two directories that
-# are not part of it are stepped over.
-if bad=$(LC_ALL=C grep -rIl '[^[:print:][:space:]]' . --exclude-dir=.git --exclude-dir=build); then
+# a suffix list would miss whatever carries none. Only .git, build/ and the
+# generated bench output are stepped over.
+if bad=$(LC_ALL=C grep -rIl '[^[:print:][:space:]]' . --exclude-dir=.git --exclude-dir=build \
+        --exclude=bench.out); then
     echo "  FAIL: non ASCII content found"
     printf '%s\n' "$bad" | head -20
 else

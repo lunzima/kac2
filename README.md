@@ -337,8 +337,11 @@ bash tests/deadcode.sh     # unused code, leftover experiment switches, non-ASCI
 
 `tests/run.sh` builds the tree first if the products are missing. The benchmark and timing
 scripts (`tests/bench.sh`, `tests/timing.sh`) read their material from `$KAC_MATERIAL`;
-a missing track is reported as an error rather than skipped. `tools/calibrate_v.c` is the
-ladder-endpoint scan and is not part of `make check`.
+a missing track is reported as an error rather than skipped. By default they measure the
+benchmark stems (`beatit20`, `croatian20`, `kissrain20`, `zuixuan3`); `KAC_TRACKS=all`
+measures every `.wav` and `.mp3` in that directory instead, an `.mp3` being decoded to a
+temporary WAV with `ffmpeg`. `tools/calibrate_v.c` is the ladder-endpoint scan and is not
+part of `make check`.
 
 ## Files
 
