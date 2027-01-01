@@ -9,3 +9,6 @@ build/
 
 # Profiling output, written wherever gprof is run from.
 gmon.out
+
+# Benchmark output, rewritten by tests/bench.sh.
+tests/bench.out

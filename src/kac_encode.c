@@ -3038,11 +3038,11 @@ static int encode_slices(kac_t *restrict g, const kac_t *restrict orig, uint8_t 
                 return KAC_TRIAL_PRUNED;
         }
         if (ms) {
-            uint32_t c;
+            uint32_t clip_n;
 
             kac_ms_merge(g->sbuf[0] + at, g->sbuf[1] + at, take);
-            *sse += block_error(orig, g, at, take, &c);
-            *clip += c;
+            *sse += block_error(orig, g, at, take, &clip_n);
+            *clip += clip_n;
             if (sse_cap >= 0 && orig->sse + *sse >= sse_cap)
                 return KAC_TRIAL_PRUNED;
         }

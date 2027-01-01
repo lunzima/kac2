@@ -71,10 +71,10 @@ static unsigned tier_hist(const uint8_t *img, size_t len, unsigned hist[KAC_TIER
         if (tb >= db)
             return 0;
         /* bit 3 of a tier byte is the block's channel form, so the tier is the
-         * rest of the byte; the bits above it carry nothing. */
+         * rest of the byte; bit 6 is reserved and must be zero. */
         b = data[tb] & KAC_TIER_MASK;
         if (b < (unsigned)KAC_TIER_MIN || b > (unsigned)KAC_TIER_MAX ||
-            (data[tb] & KAC_TIER_SPARE) != 0u)
+            (data[tb] & KAC_BLOCK_RESERVED) != 0u)
             return 0;
         hist[b]++;
         nn = kac_tiers[b - 1u].n;
